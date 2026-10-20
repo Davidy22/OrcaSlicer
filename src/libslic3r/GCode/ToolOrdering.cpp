@@ -10,6 +10,7 @@
 #include "ClipperUtils.hpp"
 #include "ParameterUtils.hpp"
 #include "GCode/ToolOrderUtils.hpp"
+#include "GCode/PurgeIntoInnerWalls.hpp"
 #include "FilamentGroupUtils.hpp"
 #include "MultiNozzleUtils.hpp"
 #include "FilamentMixer.hpp"
@@ -3446,6 +3447,9 @@ bool WipingExtrusions::is_overriddable(const ExtrusionEntityCollection& eec, con
     if (print_config.filament_soluble.get_at(m_layer_tools->extruder(eec, region)))
         return false;
 
+    if (print_config.purge_into_inner_walls)
+        return eec.is_purge_inner_wall_candidate();
+
     if (object.config().flush_into_objects)
         return true;
 
@@ -3458,6 +3462,22 @@ bool WipingExtrusions::is_overriddable(const ExtrusionEntityCollection& eec, con
 // BBS
 bool WipingExtrusions::is_support_overriddable(const ExtrusionRole role, const PrintObject& object) const
 {
+    const PrintConfig &config = object.print()->config();
+    if (config.purge_into_inner_walls) {
+        if (role == erMixed)
+            return is_support_overriddable(erSupportMaterial, object) ||
+                   is_support_overriddable(erSupportMaterialInterface, object);
+        int filament;
+        if (role == erSupportMaterial || role == erSupportTransition)
+            filament = object.config().support_filament.value;
+        else if (role == erSupportMaterialInterface)
+            filament = object.config().support_interface_filament.value;
+        else
+            return false;
+        return filament == 0 || (!config.filament_soluble.get_at(filament - 1) &&
+                                 !config.filament_is_support.get_at(filament - 1) &&
+                                 !config.filament_is_mixed.get_at(filament - 1));
+    }
     if (!object.config().flush_into_support)
         return false;
 
@@ -3474,19 +3494,289 @@ bool WipingExtrusions::is_support_overriddable(const ExtrusionRole role, const P
     return false;
 }
 
+bool WipingExtrusions::can_purge(const PrintConfig &config, unsigned int old_extruder, unsigned int new_extruder)
+{
+    return !config.filament_soluble.get_at(old_extruder) && !config.filament_soluble.get_at(new_extruder) &&
+           !config.filament_is_support.get_at(old_extruder) && !config.filament_is_support.get_at(new_extruder);
+}
+
+bool WipingExtrusions::purge_object_before(const PrintObject *a, const PrintObject *b)
+{
+    const bool a_preferred = a->config().purge_into_inner_walls_preferred.getBool();
+    const bool b_preferred = b->config().purge_into_inner_walls_preferred.getBool();
+    return a_preferred != b_preferred ? a_preferred : a->id() < b->id();
+}
+
+int WipingExtrusions::get_extruder_override(const ExtrusionEntity* entity, const PrintObject* object, size_t copy_id) const
+{
+    const auto it = entity_map.find(std::make_tuple(entity, object));
+    return it != entity_map.end() && copy_id < it->second.size() ? std::max(-1, int(it->second[copy_id])) : -1;
+}
+
+static size_t purge_model_layer_index(const PrintObject &object, const Layer *layer)
+{
+    const LayerPtrs &layers = object.layers();
+    const auto it = std::find(layers.begin(), layers.end(), layer);
+    return it == layers.end() ? layers.size() : size_t(it - layers.begin());
+}
+
+static bool purge_in_top_or_bottom_shell(size_t layer_idx, size_t layer_count, const PrintRegion &region)
+{
+    const PrintRegionConfig &config = region.config();
+    return PurgeIntoInnerWalls::in_top_or_bottom_shell(layer_idx, layer_count,
+                                                        config.top_shell_layers.value,
+                                                        config.bottom_shell_layers.value);
+}
+
+float WipingExtrusions::purge_capacity(const Print& print) const
+{
+    float capacity = 0.f;
+    for (const PrintObject *object : print.objects()) {
+        const float copies = float(object->instances().size());
+        if (const Layer *layer = object->get_layer_at_printz(m_layer_tools->print_z, EPSILON)) {
+            const size_t layer_idx = purge_model_layer_index(*object, layer);
+            for (const auto &candidate : layer->purge_inner_walls()) {
+                const auto &wall = candidate.wall;
+                if (!is_overriddable(*wall.collection, print.config(), *object, candidate.region->region()))
+                    continue;
+                if (purge_in_top_or_bottom_shell(layer_idx, object->layers().size(), candidate.region->region()))
+                    continue;
+                capacity += float(wall.collection->total_volume()) * copies;
+            }
+        }
+        if (const SupportLayer *support = object->get_support_layer_at_printz(m_layer_tools->print_z, EPSILON))
+            for_each_extrusion_leaf(support->support_fills, [&](const ExtrusionEntity &entity) {
+                if (is_support_overriddable(entity.role(), *object))
+                    capacity += float(entity.total_volume()) * copies;
+            });
+    }
+    return capacity;
+}
+
+bool WipingExtrusions::all_objects_in_top_or_bottom_shell(const Print &print) const
+{
+    bool any_object = false;
+    for (const PrintObject *object : print.objects()) {
+        const Layer *layer = object->get_layer_at_printz(m_layer_tools->print_z, EPSILON);
+        if (layer == nullptr)
+            continue;
+        any_object = true;
+        const size_t layer_idx   = purge_model_layer_index(*object, layer);
+        const size_t layer_count = object->layers().size();
+        for (const LayerRegion *layerm : layer->regions())
+            if (!purge_in_top_or_bottom_shell(layer_idx, layer_count, layerm->region()))
+                return false; // a non-shell region at this height can absorb purge
+    }
+    return any_object;
+}
+
+static bool wall_matches_purge_color(const LayerTools &lt, const ExtrusionEntityCollection &wall,
+                                     const PrintRegion &region, unsigned int extruder)
+{
+    return lt.extruder(wall, region) == extruder || lt.wall_extruder_id(region) == extruder;
+}
+
 // Following function iterates through all extrusions on the layer, remembers those that could be used for wiping after toolchange
 // and returns volume that is left to be wiped on the wipe tower.
-float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int old_extruder, unsigned int new_extruder, float volume_to_wipe)
+// stats: reference to FilamentChangeStats to update purge-into-inner-walls statistics
+float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int old_extruder, unsigned int new_extruder, float volume_to_wipe, FilamentChangeStats& stats)
 {
     const LayerTools& lt = *m_layer_tools;
     const float min_infill_volume = 0.f; // ignore infill with smaller volume than this
 
-    if (! this->something_overridable || volume_to_wipe <= 0. || print.config().filament_soluble.get_at(old_extruder) || print.config().filament_soluble.get_at(new_extruder))
-        return std::max(0.f, volume_to_wipe); // Soluble filament cannot be wiped in a random infill, neither the filament after it
+    // Remember the layer's entry filament even when its first changes involve
+    // protected material. The first eligible change may occur much later.
+    if (print.config().purge_into_inner_walls && m_purge_initial_extruder < 0)
+        m_purge_initial_extruder = int(old_extruder);
 
-    // BBS
-    if (print.config().filament_is_support.get_at(old_extruder) || print.config().filament_is_support.get_at(new_extruder))
-        return std::max(0.f, volume_to_wipe); // Support filament cannot be used to print support, infill, wipe_tower, etc.
+    // Neither soluble/dedicated support material nor the material immediately
+    // after it may contaminate a model or an ordinary support body.
+    if (!this->something_overridable || volume_to_wipe <= 0. || !can_purge(print.config(), old_extruder, new_extruder))
+        return std::max(0.f, volume_to_wipe);
+
+    // ORCA: Purge into inner walls - handle purge mode separately
+    // This replaces the prime tower; no tower fallback
+    if (print.config().purge_into_inner_walls.getBool()) {
+        const float requested_volume = std::max(0.f, volume_to_wipe);
+        float purge_consumed = 0.f;
+
+        // Deterministic object order for equal-priority loops and support fallback.
+        // Wall allocation below compares loop volumes across all objects.
+        ConstPrintObjectPtrs purge_object_list = print.objects().vector();
+        std::sort(purge_object_list.begin(), purge_object_list.end(), purge_object_before);
+
+        // Proportional reduction: if this layer's inner walls/supports cannot absorb
+        // the layer's total purge demand even after the demand-driven wall
+        // growth in PrintObject::make_perimeters() and support wall growth,
+        // scale eligible toolchanges on the layer down by the same factor. The walls then still fill
+        // completely (no unprinted gaps), each color is short by the same
+        // relative amount, and the shortfall is reported by
+        // Print::_plan_purge_into_inner_walls(). Computed lazily on the
+        // layer's first toolchange, before any of its walls are overridden.
+        if (m_purge_layer_scale < 0.f) {
+            const float capacity = purge_capacity(print);
+            int prev_extruder = m_purge_initial_extruder;
+            const float layer_demand = PurgeIntoInnerWalls::purge_demand<float>(lt.extruders, prev_extruder,
+                [&print](unsigned int from, unsigned int to) {
+                    return WipingExtrusions::can_purge(print.config(), from, to)
+                        ? estimate_flush_volume(print.config(), from, to) : 0.f;
+                });
+            m_purge_layer_scale = layer_demand > 0.f ? std::min(1.f, capacity / layer_demand) : 1.f;
+        }
+        float remaining = requested_volume * m_purge_layer_scale;
+
+        // Candidates from every object are pooled and claimed in
+        // wall_tier()/wall_before() order below, not object by object: do not
+        // exhaust a smaller object's walls just because its ID sorts before
+        // an object whose loops rank higher in that order.
+        struct PurgeCandidate {
+            const ExtrusionEntityCollection* collection;
+            const PrintObject* object;
+            unsigned int copy;
+            int inset_idx;
+            bool matches_purge_color;
+            bool is_existing;
+            bool preferred;
+            float volume;
+        };
+        std::vector<PurgeCandidate> candidates;
+
+        for (const PrintObject* object : purge_object_list) {
+            const Layer* this_layer = object->get_layer_at_printz(lt.print_z, EPSILON);
+            if (this_layer == nullptr)
+                continue;
+
+            size_t num_of_copies = object->instances().size();
+            const bool preferred = object->config().purge_into_inner_walls_preferred.getBool();
+            const size_t layer_idx = purge_model_layer_index(*object, this_layer);
+
+            for (const auto &candidate : this_layer->purge_inner_walls()) {
+                const LayerRegion *layerm = candidate.region;
+                const auto *coll = candidate.wall.collection;
+                if (!is_overriddable(*coll, print.config(), *object, layerm->region()))
+                    continue;
+                // Shell layers never absorb purge; their loops stay native.
+                if (purge_in_top_or_bottom_shell(layer_idx, object->layers().size(), layerm->region()))
+                    continue;
+
+                const bool matches_purge_color = wall_matches_purge_color(lt, *coll, layerm->region(), new_extruder);
+                const int inset_idx = coll->get_max_inset_idx();
+                const bool is_existing = coll->is_existing_purge_wall();
+                const float wall_volume = static_cast<float>(coll->total_volume());
+                for (unsigned int copy = 0; copy < num_of_copies; ++copy)
+                    candidates.push_back({coll, object, copy, inset_idx, matches_purge_color,
+                                          is_existing, preferred, wall_volume});
+            }
+        }
+
+        // Group loops into (object priority, exterior color) tiers across all
+        // objects, not one whole object at a time, then order each tier with
+        // wall_before(): matching walls by distance to their exterior, foreign
+        // walls deepest loop first, i.e. innermost. Equal keys keep
+        // deterministic object/copy order and shell reuse.
+        std::stable_sort(candidates.begin(), candidates.end(), [](const PurgeCandidate& a, const PurgeCandidate& b) {
+            const auto a_tier = PurgeIntoInnerWalls::wall_tier(a.preferred, a.matches_purge_color);
+            const auto b_tier = PurgeIntoInnerWalls::wall_tier(b.preferred, b.matches_purge_color);
+            if (a_tier != b_tier)
+                return a_tier > b_tier;
+            return PurgeIntoInnerWalls::wall_before(a.matches_purge_color, a.inset_idx, a.is_existing, a.volume,
+                                                    b.matches_purge_color, b.inset_idx, b.is_existing, b.volume);
+        });
+
+        // Phase 1: model inner walls. Tiers run in wall_tier() order, so purge
+        // asking for the color a region already prints on its exterior is
+        // served before a foreign region loses a wall, and only then does the
+        // next tier get a turn. Inside a tier the walls are claimed in
+        // wall_before() order, front to back, never re-picked: a matching tier
+        // works inwards from its own exterior, and a foreign tier works
+        // outwards from the deepest loop of every object. The two tiers
+        // therefore consume the stack from opposite ends, so a transition that
+        // runs early cannot take the shell another transition would have
+        // printed in its own exterior color - it can only take the inner loops.
+        // Both keep the purge color one contiguous run and the loops nearest a
+        // visible boundary out of it. Visible boundaries stay native because
+        // only inset_idx > 0 loops are ever tagged as candidates (see
+        // ExtrusionEntityCollection::is_purge_inner_wall_candidate()).
+        const auto claim = [&](const PurgeCandidate& cand) {
+            const size_t num_of_copies = cand.object->instances().size();
+            set_extruder_override(cand.collection, cand.object, cand.copy, new_extruder, num_of_copies);
+            remaining -= cand.volume;
+            purge_consumed += cand.volume;
+        };
+
+        for (size_t tier_begin = 0; remaining > 0.f && tier_begin < candidates.size();) {
+            const auto tier_key = PurgeIntoInnerWalls::wall_tier(candidates[tier_begin].preferred,
+                                                                candidates[tier_begin].matches_purge_color);
+            size_t tier_end = tier_begin;
+            while (tier_end < candidates.size() &&
+                   PurgeIntoInnerWalls::wall_tier(candidates[tier_end].preferred,
+                                                  candidates[tier_end].matches_purge_color) == tier_key)
+                ++tier_end;
+
+            // Claimed loops are dropped from this list, which stays in
+            // wall_before() order because the tier is sorted that way: ascending
+            // volume for a foreign tier, nearest-exterior first for a matching
+            // one. Always taking the front keeps the claim run contiguous in
+            // that order; jumping to whichever loop fits the remainder best
+            // would interleave purge and native loops and band the walls.
+            std::vector<size_t> unclaimed;
+            unclaimed.reserve(tier_end - tier_begin);
+            for (size_t i = tier_begin; i < tier_end; ++i)
+                if (!is_entity_overridden(candidates[i].collection, candidates[i].object, candidates[i].copy))
+                    unclaimed.push_back(i);
+
+            while (remaining > 0.f && !unclaimed.empty()) {
+                const size_t index = unclaimed.front();
+                unclaimed.erase(unclaimed.begin());
+                claim(candidates[index]);
+            }
+            tier_begin = tier_end;
+        }
+
+        // Phase 2: support walls and fill, only for volume phase 1 could not
+        // place in any model inner wall of the layer (every object, including
+        // objects with the priority checkbox). A support that happens to print
+        // in the purge filament's color never promotes itself above a model
+        // wall: color only orders interior candidates against each other.
+        // Allocate leaves, not an entire support layer: different changes and
+        // copies may need different purge filaments; unclaimed paths stay native.
+        for (const PrintObject *object : purge_object_list) {
+            if (remaining <= 0.f)
+                break;
+            const SupportLayer *support = object->get_support_layer_at_printz(lt.print_z, EPSILON);
+            if (support == nullptr)
+                continue;
+            const size_t copies = object->instances().size();
+            for (size_t copy = 0; copy < copies && remaining > 0.f; ++copy)
+                for_each_extrusion_leaf(support->support_fills, [&](const ExtrusionEntity &entity) {
+                    if (remaining <= 0.f || !is_support_overriddable(entity.role(), *object) ||
+                        is_entity_overridden(&entity, object, copy))
+                        return;
+                    const float volume = float(entity.total_volume());
+                    if (volume <= 0.f)
+                        return;
+                    set_extruder_override(&entity, object, copy, new_extruder, copies);
+                    remaining -= volume;
+                    purge_consumed += volume;
+                });
+        }
+
+        // The part of the requested volume that did not fit into inner walls
+        // (because of the proportional reduction, or because whole candidate
+        // collections are coarser than the budget).
+        const float shortfall = std::max(0.f, requested_volume - purge_consumed);
+
+        // Update statistics
+        if (shortfall > 0.f) {
+            ++stats.purge_inner_walls_affected_transition_count;
+            if (!m_purge_shortfall_counted) {
+                m_purge_shortfall_counted = true;
+                ++stats.purge_inner_walls_affected_layer_count;
+            }
+        }
+
+        return shortfall;
+    }
 
     // we will sort objects so that dedicated for wiping are at the beginning:
     ConstPrintObjectPtrs object_list = print.objects().vector();
@@ -3617,12 +3907,41 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
 
 
 
+// Purge into inner walls: can this transition print the purge color on a wall
+// that already carries it? Print::_wipe_purge_at_toolchanges() raises those
+// transitions to the front of the layer's allocation order, so a transition that
+// has to repaint a foreign region's walls cannot claim a shell first and leave
+// the color-matched one further in.
+bool WipingExtrusions::has_matching_target(const Print &print, unsigned int new_extruder) const
+{
+    if (!print.config().purge_into_inner_walls.getBool())
+        return false;
+    const LayerTools &lt = *m_layer_tools;
+    for (const PrintObject *object : print.objects())
+        if (const Layer *layer = object->get_layer_at_printz(lt.print_z, EPSILON)) {
+            const size_t layer_idx = purge_model_layer_index(*object, layer);
+            for (const auto &candidate : layer->purge_inner_walls()) {
+                if (purge_in_top_or_bottom_shell(layer_idx, object->layers().size(), candidate.region->region()))
+                    continue;
+                if (this->is_overriddable(*candidate.wall.collection, print.config(), *object, candidate.region->region()) &&
+                    wall_matches_purge_color(lt, *candidate.wall.collection, candidate.region->region(), new_extruder))
+                    return true;
+            }
+        }
+    return false;
+}
+
 // Called after all toolchanges on a layer were mark_infill_overridden. There might still be overridable entities,
 // that were not actually overridden. If they are part of a dedicated object, printing them with the extruder
 // they were initially assigned to might mean violating the perimeter-infill order. We will therefore go through
 // them again and make sure we override it.
 void WipingExtrusions::ensure_perimeters_infills_order(const Print& print)
 {
+    // Unlike dedicated flush objects, purge targets keep all unclaimed
+    // geometry on its normal filament. Never force-override their outer walls.
+    if (print.config().purge_into_inner_walls)
+        return;
+
 	if (! this->something_overridable)
 		return;
 
