@@ -56,7 +56,11 @@ public:
 
     // Read-only, per-entity/per-copy routing (unclaimed/native returns -1).
     int get_extruder_override(const ExtrusionEntity* entity, const PrintObject* object, size_t copy_id) const;
-    float purge_capacity(const Print& print, unsigned int initial_extruder) const;
+    // Total inner-wall/support volume this layer could absorb purge into,
+    // across every toolchange: each candidate wall is claimed at most once,
+    // so no entry-filament argument is needed (callers that walk toolchanges
+    // track the entry filament separately for the demand side).
+    float purge_capacity(const Print& print) const;
     static bool can_purge(const PrintConfig& config, unsigned int old_extruder, unsigned int new_extruder);
     // Purge allocation order: objects marked "prioritize purge into inner
     // walls" first, then the stable object order. Both the demand-driven

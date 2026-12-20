@@ -34,6 +34,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 #include <utility>
 
@@ -467,6 +468,79 @@ TEST_CASE("Purge wall replanning restores changed inputs and preserves unrelated
         if (should_grow)
             REQUIRE(grown > 0);
     }
+}
+
+TEST_CASE("Prioritized object grows to absorb the purge before other objects are used", "[PurgeIntoInnerWalls][Regression]")
+{
+    const char *generator = GENERATE("classic", "arachne");
+    CAPTURE(generator);
+
+    Model model;
+    Print print;
+    DynamicPrintConfig config = purge_config(generator, 3);
+    // Each layer changes filament there and back, so a 25 mm3 prime volume
+    // is a 50 mm3 layer demand: well above what either 20 mm cube's three
+    // configured walls hold (~12 mm3), but below what one cube holds once
+    // grown solid (~73 mm3). An equal split therefore leaves the prioritized
+    // object half hollow and sends the rest elsewhere.
+    config.set_deserialize_strict({{"prime_volume", 25.}, {"enable_support", false}});
+    init_purge_print(print, model, config, true);
+    print.process();
+    REQUIRE(print.objects().size() == 2);
+    const PrintObject *preferred = print.objects().front();
+    const PrintObject *other = print.objects().back();
+    REQUIRE(preferred->config().purge_into_inner_walls_preferred.getBool());
+    REQUIRE_FALSE(other->config().purge_into_inner_walls_preferred.getBool());
+    REQUIRE(preferred->layers().size() > 2);
+    REQUIRE(other->layers().size() > 2);
+
+    const auto wall_stats = [](const PrintObject *object, size_t layer_idx) {
+        size_t loops = 0, grown = 0;
+        double candidate_volume = 0.;
+        const Layer *layer = object->layers()[layer_idx];
+        for (const LayerRegion *region : layer->regions())
+            for_each_extrusion_leaf(region->perimeters, [&](const ExtrusionEntity &entity) {
+                if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(&entity)) {
+                    ++loops;
+                    grown += loop->generated_for_purge;
+                }
+            });
+        for (const auto &candidate : layer->purge_inner_walls())
+            candidate_volume += candidate.wall.collection->total_volume();
+        return std::make_tuple(loops, grown, candidate_volume);
+    };
+    // A middle layer: no top/bottom shell surface changes the wall stack.
+    const auto [preferred_loops, preferred_grown, preferred_volume] = wall_stats(preferred, 2);
+    const auto [other_loops, other_grown, other_volume] = wall_stats(other, 2);
+    CAPTURE(preferred_loops, preferred_grown, preferred_volume, other_loops, other_grown, other_volume);
+    // The prioritized object is the purge tower: it alone grows extra walls,
+    // until its inner walls can hold the layer's purge on their own.
+    CHECK(preferred_grown > 0);
+    CHECK(preferred_volume > 49.);
+    CHECK(preferred_loops > other_loops);
+    // The other object keeps exactly its configured walls: no grown loops
+    // were created for purge on it.
+    CHECK(other_grown == 0);
+    CHECK(other_loops == 3);
+
+    // And the allocation agrees: with the prioritized object's grown walls
+    // able to absorb the purge, no wall of the other object is repainted.
+    size_t preferred_overrides = 0, other_overrides = 0;
+    for (const LayerTools &tools : print.tool_ordering())
+        for (const PrintObject *object : print.objects()) {
+            const Layer *layer = object->get_layer_at_printz(tools.print_z, EPSILON);
+            if (layer == nullptr)
+                continue;
+            for (const LayerRegion *region : layer->regions())
+                for (const ExtrusionEntity *entity : region->perimeters.entities) {
+                    const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(entity);
+                    REQUIRE(collection != nullptr);
+                    if (tools.wiping_extrusions().is_entity_overridden(collection, object, 0))
+                        (object == preferred ? preferred_overrides : other_overrides) += 1;
+                }
+        }
+    CHECK(preferred_overrides > 0);
+    CHECK(other_overrides == 0);
 }
 
 TEST_CASE("Shared model copies size purge walls like print instances", "[PurgeIntoInnerWalls][Regression]")

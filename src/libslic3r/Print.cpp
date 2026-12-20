@@ -6004,19 +6004,37 @@ void Print::_plan_purge_into_inner_walls()
     std::stable_sort(support_objects.begin(), support_objects.end(), WipingExtrusions::purge_object_before);
     int previous_extruder = int(m_wipe_tower_data.tool_ordering.first_extruder());
     for (LayerTools &tools : m_wipe_tower_data.tool_ordering.layer_tools()) {
-        const unsigned int initial_extruder = unsigned(previous_extruder);
         const double demand = PurgeIntoInnerWalls::purge_demand<double>(tools.extruders, previous_extruder,
             [this](unsigned int from, unsigned int to) {
                 return WipingExtrusions::can_purge(m_config, from, to) ? estimate_flush_volume(m_config, from, to) : 0.f;
             });
-        double deficit = demand - tools.wiping_extrusions().purge_capacity(*this, initial_extruder);
+        double deficit = demand - tools.wiping_extrusions().purge_capacity(*this);
         if (deficit <= EPSILON)
             continue;
+
+        // Extra support walls are grown purge capacity just like extra model
+        // walls, so they obey the same prioritization (see the demand split
+        // in PrintObject::make_perimeters()): when an object printing this
+        // layer is marked "Prioritize purge into inner walls", only marked
+        // objects grow support walls. Otherwise the prioritized object's
+        // supports run out, a non-prioritized object's supports are thickened
+        // instead, and the allocation below quite correctly sends the purge
+        // there. Existing (native) support paths of every object remain
+        // usable as allocation fallback either way.
+        bool any_preferred = false;
+        for (const PrintObject *object : m_objects)
+            if (object->get_layer_at_printz(tools.print_z, EPSILON) != nullptr &&
+                object->config().purge_into_inner_walls_preferred.getBool()) {
+                any_preferred = true;
+                break;
+            }
 
         // Account for every copy of a shared layer, while growing its physical
         // toolpaths just once. Keep object order deterministic.
         std::vector<std::pair<SupportLayer *, size_t>> supports;
         for (PrintObject *object : support_objects) {
+            if (any_preferred && !object->config().purge_into_inner_walls_preferred.getBool())
+                continue;
             if (!tools.wiping_extrusions().is_support_overriddable(erSupportMaterial, *object))
                 continue;
             SupportLayer *support = object->get_support_layer_at_printz(tools.print_z, EPSILON);

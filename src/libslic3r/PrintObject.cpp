@@ -720,23 +720,48 @@ void PrintObject::make_perimeters()
             // This object's share of each layer's purge demand: the total
             // demand of a layer is the sum of the flush volumes of its
             // toolchanges (in print order, estimate only) and is split evenly
-            // between the objects printing that layer. Whatever is still
-            // missing at allocation time falls back to other objects' existing
-            // walls and then to proportional reduction (with a warning), so an
+            // between the objects that may grow purge walls on that layer.
+            // Those are the objects marked "Prioritize purge into inner
+            // walls"; only when no object printing the layer is marked does
+            // every object printing it grow, so the global toggle alone still
+            // works. A non-prioritized object therefore keeps its configured
+            // walls and this one is grown - up to solid if needed - until it
+            // can absorb the layer's whole purge, instead of every object
+            // growing just enough for an equal share and the allocation
+            // spilling into all of them. Whatever is still missing at
+            // allocation time falls back to other objects' existing walls
+            // and then to proportional reduction (with a warning), so an
             // over-estimate only costs extra walls.
             std::vector<float> demand(m_layers.size(), 0.f);
             {
                 const auto &objects = m_print->objects();
+                const bool this_preferred = this->config().purge_into_inner_walls_preferred.getBool();
                 int prev_filament = -1;
                 for (size_t layer_idx = 0; layer_idx < m_layers.size(); ++layer_idx) {
                     const coordf_t z = m_layers[layer_idx]->print_z;
-                    float layer_demand    = 0.f;
-                    int   preferred_count = 0;
+                    float layer_demand = 0.f;
+                    // Count generating objects, not PrintObjects: recipients
+                    // of shared layers never run make_perimeters(), and the
+                    // one generating object is already credited with every
+                    // recipient's copies in measure_layer() below. Counting
+                    // each recipient as another target would shrink the
+                    // generator's share by the size of its sharing group and
+                    // leave the group's walls sized for a fraction of the
+                    // demand its copies are asked to absorb at allocation.
+                    std::set<const PrintObject *> generators, preferred_generators;
                     for (const PrintObject *object : objects) {
                         const Layer *layer = object->get_layer_at_printz(z, EPSILON);
                         if (layer == nullptr)
                             continue;
-                        ++preferred_count;
+                        const PrintObject *generator = object->get_shared_object() != nullptr
+                            ? object->get_shared_object() : object;
+                        generators.insert(generator);
+                        if (object->config().purge_into_inner_walls_preferred.getBool())
+                            preferred_generators.insert(generator);
+                        // A recipient's layers are the generator's own layer
+                        // objects; walking its sequence again would count the
+                        // same physical toolchanges a second time.
+                        if (generator == object)
                         PurgeIntoInnerWalls::for_each_toolchange(layer_filament_sequence(layer), prev_filament,
                             [&](unsigned int from, unsigned int to) {
                                 if (!WipingExtrusions::can_purge(purge_cfg, from, to))
@@ -753,8 +778,16 @@ void PrintObject::make_perimeters()
                                 layer_demand += volume;
                             });
                     }
-                    if (preferred_count > 0)
-                        demand[layer_idx] = layer_demand / float(preferred_count);
+                    // Grow only on the layer's prioritized generating
+                    // objects, or on every generating object when none of
+                    // them is prioritized. The downward taper below stays
+                    // inside this object, so a zero demand here also keeps
+                    // its lower layers native.
+                    const bool   this_grows   = preferred_generators.empty() || this_preferred;
+                    const size_t target_count = preferred_generators.empty()
+                        ? generators.size() : preferred_generators.size();
+                    if (this_grows && target_count > 0)
+                        demand[layer_idx] = layer_demand / float(target_count);
                 }
             }
 

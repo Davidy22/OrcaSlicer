@@ -3521,7 +3521,7 @@ int WipingExtrusions::get_extruder_override(const ExtrusionEntity* entity, const
     return it != entity_map.end() && copy_id < it->second.size() ? std::max(-1, int(it->second[copy_id])) : -1;
 }
 
-float WipingExtrusions::purge_capacity(const Print& print, unsigned int initial_extruder) const
+float WipingExtrusions::purge_capacity(const Print& print) const
 {
     float capacity = 0.f;
     for (const PrintObject *object : print.objects()) {
@@ -3588,7 +3588,7 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
         // Print::_plan_purge_into_inner_walls(). Computed lazily on the
         // layer's first toolchange, before any of its walls are overridden.
         if (m_purge_layer_scale < 0.f) {
-            const float capacity = purge_capacity(print, unsigned(m_purge_initial_extruder));
+            const float capacity = purge_capacity(print);
             int prev_extruder = m_purge_initial_extruder;
             const float layer_demand = PurgeIntoInnerWalls::purge_demand<float>(lt.extruders, prev_extruder,
                 [&print](unsigned int from, unsigned int to) {
@@ -3599,9 +3599,10 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
         }
         float remaining = requested_volume * m_purge_layer_scale;
 
-        // The object preference comes first, then the largest eligible wall
-        // loops across the layer. Do not exhaust a smaller object's walls just
-        // because its ID sorts before an object with larger loops.
+        // Candidates from every object are pooled and claimed in
+        // wall_tier()/wall_before() order below, not object by object: do not
+        // exhaust a smaller object's walls just because its ID sorts before
+        // an object whose loops rank higher in that order.
         struct PurgeCandidate {
             const ExtrusionEntityCollection* collection;
             const PrintObject* object;
@@ -3663,9 +3664,9 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
         // runs early cannot take the shell another transition would have
         // printed in its own exterior color - it can only take the inner loops.
         // Both keep the purge color one contiguous run and the loops nearest a
-        // visible boundary out of it. The
-        // shell reservation below keeps every visible boundary native whichever
-        // loop was picked.
+        // visible boundary out of it. Visible boundaries stay native because
+        // only inset_idx > 0 loops are ever tagged as candidates (see
+        // ExtrusionEntityCollection::is_purge_inner_wall_candidate()).
         const auto claim = [&](const PurgeCandidate& cand) {
             const size_t num_of_copies = cand.object->instances().size();
             set_extruder_override(cand.collection, cand.object, cand.copy, new_extruder, num_of_copies);
