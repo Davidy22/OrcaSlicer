@@ -8501,8 +8501,7 @@ void PrintConfigDef::init_fff_params()
         "Model inner walls of every object, including the prioritized ones, are used up before any support is considered; a support "
         "that happens to print in the purge color is not preferred over a model. "
         "If model inner walls cannot absorb the full purge volume, support walls and fill are used next, including outer support walls. "
-        "Support wall loops are increased only for the remaining demand, and only on the objects that receive extra model walls, "
-        "until it fits or the support is solid. "
+        "Support wall loops are increased only for the remaining demand, until it fits or the support is solid. "
         "Extra loops taper out downward, one loop fewer per layer, so they do not run down the full height of the object or of its supports. "
         "If the available volume is still insufficient, purge volume is reduced and color bleeding may occur. "
         "Soluble and dedicated support filaments are not used for purging.");

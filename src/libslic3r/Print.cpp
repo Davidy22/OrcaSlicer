@@ -2513,6 +2513,22 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
         add_warning(warningtemp);
     }
 
+    // Same silent hole as the belt tower above, for the same reason: enabling
+    // purge into inner walls disables the prime tower (normalize_fdm), but the
+    // planner, the wall growth and the candidate tagging all require by-layer,
+    // non-spiral printing. Without this warning those modes would change
+    // filament with nowhere to purge and no indication anything is missing.
+    if (m_config.purge_into_inner_walls.value
+        && (m_config.print_sequence == PrintSequence::ByObject || m_config.spiral_mode.value)
+        && extruders.size() > 1) {
+        StringObjectException warningtemp;
+        warningtemp.string     = L("Purge into inner walls is not available in \"By object\" print sequence or spiral mode; "
+                                   "filament changes will not be purged.");
+        warningtemp.opt_key    = "purge_into_inner_walls";
+        warningtemp.is_warning = true;
+        add_warning(warningtemp);
+    }
+
     // The purge tower is a model object the GUI creates and sizes; libslic3r only purges
     // into one that exists. A project sliced without it (the CLI on a project saved before
     // the tower was generated) changes filament with nowhere to purge.
@@ -6012,29 +6028,16 @@ void Print::_plan_purge_into_inner_walls()
         if (deficit <= EPSILON)
             continue;
 
-        // Extra support walls are grown purge capacity just like extra model
-        // walls, so they obey the same prioritization (see the demand split
-        // in PrintObject::make_perimeters()): when an object printing this
-        // layer is marked "Prioritize purge into inner walls", only marked
-        // objects grow support walls. Otherwise the prioritized object's
-        // supports run out, a non-prioritized object's supports are thickened
-        // instead, and the allocation below quite correctly sends the purge
-        // there. Existing (native) support paths of every object remain
-        // usable as allocation fallback either way.
-        bool any_preferred = false;
-        for (const PrintObject *object : m_objects)
-            if (object->get_layer_at_printz(tools.print_z, EPSILON) != nullptr &&
-                object->config().purge_into_inner_walls_preferred.getBool()) {
-                any_preferred = true;
-                break;
-            }
-
+        // Any object's support may grow extra walls and receive purge,
+        // regardless of which model it is attached to: prioritization is an
+        // ordering, not an eligibility gate. support_objects is already
+        // sorted with purge_object_before(), so supports attached to
+        // prioritized objects grow first, and the allocation below only
+        // reaches any support after every model inner wall on the layer.
         // Account for every copy of a shared layer, while growing its physical
         // toolpaths just once. Keep object order deterministic.
         std::vector<std::pair<SupportLayer *, size_t>> supports;
         for (PrintObject *object : support_objects) {
-            if (any_preferred && !object->config().purge_into_inner_walls_preferred.getBool())
-                continue;
             if (!tools.wiping_extrusions().is_support_overriddable(erSupportMaterial, *object))
                 continue;
             SupportLayer *support = object->get_support_layer_at_printz(tools.print_z, EPSILON);

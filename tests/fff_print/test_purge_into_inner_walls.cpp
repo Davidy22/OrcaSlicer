@@ -719,6 +719,32 @@ TEST_CASE("Inner-wall purge warns only for a measured shortfall without a print-
     CHECK(warning.level == PrintStateBase::WarningLevel::NOTIFICATION_ONLY);
 }
 
+TEST_CASE("Inner-wall purge warns when the print mode cannot purge at all", "[PurgeIntoInnerWalls][Regression]")
+{
+    // The planner, the wall growth and the candidate tagging all require
+    // by-layer, non-spiral printing, while enabling the feature disables the
+    // prime tower. Those modes must say so instead of silently changing
+    // filament with nowhere to purge (the belt purge tower already warns
+    // the same way).
+    Model model;
+    Print print;
+    DynamicPrintConfig config = purge_config("classic", 3);
+    config.set_deserialize_strict({{"print_sequence", "by object"}});
+    init_purge_print(print, model, config);
+    // Sequential clearance needs far more room than the by-layer fixture.
+    ModelInstance *second = model.objects.back()->instances.front();
+    second->set_offset(second->get_offset() + Vec3d(100., 0., 0.));
+    print.apply(model, config);
+    std::vector<StringObjectException> warnings;
+    const StringObjectException validation = print.validate(&warnings);
+    INFO(validation.string);
+    REQUIRE(validation.string.empty());
+    const bool warned = std::any_of(warnings.begin(), warnings.end(), [](const StringObjectException &warning) {
+        return warning.is_warning && warning.opt_key == "purge_into_inner_walls";
+    });
+    CHECK(warned);
+}
+
 TEST_CASE("Purge allocation ranks preferred objects then loop depth across objects", "[PurgeIntoInnerWalls][Regression]")
 {
     const char *generator = GENERATE("classic", "arachne");
