@@ -318,7 +318,7 @@ TEST_CASE("Support replanning grows only for residual demand and disabling purge
             CHECK(support->purge_support_regions.empty());
 }
 
-TEST_CASE("Only objects eligible for extra model walls grow extra support walls", "[PurgeSupport][PurgeIntoInnerWalls][Regression]")
+TEST_CASE("Support walls grow on any object regardless of model prioritization", "[PurgeSupport][PurgeIntoInnerWalls][Regression]")
 {
     const char *style = GENERATE("normal", "tree_hybrid", "organic");
     CAPTURE(style);
@@ -345,13 +345,15 @@ TEST_CASE("Only objects eligible for extra model walls grow extra support walls"
     // Control: with no object prioritized, every object may grow support walls.
     REQUIRE(grown_support_regions(print, 0) + grown_support_regions(print, 1) > 0);
 
-    // Prioritizing the first object must not leave its purge in the second
-    // object's grown support: that object's model walls were never allowed to
-    // grow, so growing its support would take purge its inner walls had room for.
+    // Prioritization orders purge targets; it does not make any object's
+    // support ineligible. Give the prioritized object no supports at all, so
+    // the only support walls that can grow belong to the non-prioritized
+    // object - and grow they must, or its purge has nowhere to go.
     model.objects.front()->config.set_key_value("purge_into_inner_walls_preferred", new ConfigOptionBool(true));
+    model.objects.front()->config.set_key_value("enable_support", new ConfigOptionBool(false));
     print.apply(model, config);
     print.process();
-    CHECK(grown_support_regions(print, 1) == 0);
+    CHECK(grown_support_regions(print, 1) > 0);
 }
 
 TEST_CASE("Protected material changes do not add a fictitious purge transition", "[PurgeSupport][PurgeIntoInnerWalls][Regression]")
@@ -367,7 +369,7 @@ TEST_CASE("Protected material changes do not add a fictitious purge transition",
     tools.extruders = {0, 2, 1, 3};
     WipingExtrusions &wiping = tools.wiping_extrusions();
     REQUIRE(wiping.is_support_overriddable_and_mark(erMixed, *print.objects().front()));
-    const float capacity = wiping.purge_capacity(print, 2);
+    const float capacity = wiping.purge_capacity(print);
     REQUIRE(capacity > 0.f);
     const float demand = capacity * 0.75f;
     config.set_deserialize_strict({{"prime_volume", double(demand)}});

@@ -2513,6 +2513,22 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
         add_warning(warningtemp);
     }
 
+    // Same silent hole as the belt tower above, for the same reason: enabling
+    // purge into inner walls disables the prime tower (normalize_fdm), but the
+    // planner, the wall growth and the candidate tagging all require by-layer,
+    // non-spiral printing. Without this warning those modes would change
+    // filament with nowhere to purge and no indication anything is missing.
+    if (m_config.purge_into_inner_walls.value
+        && (m_config.print_sequence == PrintSequence::ByObject || m_config.spiral_mode.value)
+        && extruders.size() > 1) {
+        StringObjectException warningtemp;
+        warningtemp.string     = L("Purge into inner walls is not available in \"By object\" print sequence or spiral mode; "
+                                   "filament changes will not be purged.");
+        warningtemp.opt_key    = "purge_into_inner_walls";
+        warningtemp.is_warning = true;
+        add_warning(warningtemp);
+    }
+
     // The purge tower is a model object the GUI creates and sizes; libslic3r only purges
     // into one that exists. A project sliced without it (the CLI on a project saved before
     // the tower was generated) changes filament with nowhere to purge.
@@ -6004,15 +6020,20 @@ void Print::_plan_purge_into_inner_walls()
     std::stable_sort(support_objects.begin(), support_objects.end(), WipingExtrusions::purge_object_before);
     int previous_extruder = int(m_wipe_tower_data.tool_ordering.first_extruder());
     for (LayerTools &tools : m_wipe_tower_data.tool_ordering.layer_tools()) {
-        const unsigned int initial_extruder = unsigned(previous_extruder);
         const double demand = PurgeIntoInnerWalls::purge_demand<double>(tools.extruders, previous_extruder,
             [this](unsigned int from, unsigned int to) {
                 return WipingExtrusions::can_purge(m_config, from, to) ? estimate_flush_volume(m_config, from, to) : 0.f;
             });
-        double deficit = demand - tools.wiping_extrusions().purge_capacity(*this, initial_extruder);
+        double deficit = demand - tools.wiping_extrusions().purge_capacity(*this);
         if (deficit <= EPSILON)
             continue;
 
+        // Any object's support may grow extra walls and receive purge,
+        // regardless of which model it is attached to: prioritization is an
+        // ordering, not an eligibility gate. support_objects is already
+        // sorted with purge_object_before(), so supports attached to
+        // prioritized objects grow first, and the allocation below only
+        // reaches any support after every model inner wall on the layer.
         // Account for every copy of a shared layer, while growing its physical
         // toolpaths just once. Keep object order deterministic.
         std::vector<std::pair<SupportLayer *, size_t>> supports;
