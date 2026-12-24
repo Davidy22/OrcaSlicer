@@ -61,6 +61,10 @@ public:
     // so no entry-filament argument is needed (callers that walk toolchanges
     // track the entry filament separately for the demand side).
     float purge_capacity(const Print& print) const;
+    // True when every object at this z is on top/bottom shell layers, whose
+    // walls never absorb purge; such heights skip support growth and the
+    // shortfall warning (see Print::_plan_purge_into_inner_walls()).
+    bool all_objects_in_top_or_bottom_shell(const Print& print) const;
     static bool can_purge(const PrintConfig& config, unsigned int old_extruder, unsigned int new_extruder);
     // Purge allocation order: objects marked "prioritize purge into inner
     // walls" first, then the stable object order. Both the demand-driven

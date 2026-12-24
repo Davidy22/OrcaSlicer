@@ -10,6 +10,7 @@
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/GCode/PurgeIntoInnerWalls.hpp"
 #include "libslic3r/GCode/ToolOrdering.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/Model.hpp"
@@ -19,6 +20,7 @@
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/libslic3r.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -207,17 +209,26 @@ TEST_CASE("Supports absorb residual purge after model walls and grow past two lo
         // Support paths get purge only after model walls are excluded; the
         // outermost shell of each wall family is exempt, so with support
         // claimed every non-shell purge candidate must be overridden.
+        // Shell layers stay native even here (excluded from purge).
         if (support_claimed)
             for (const PrintObject *object : print.objects())
-                if (const Layer *layer = object->get_layer_at_printz(tools.print_z, EPSILON))
+                if (const Layer *layer = object->get_layer_at_printz(tools.print_z, EPSILON)) {
+                    const auto &layers = object->layers();
+                    const size_t layer_idx = size_t(std::find(layers.begin(), layers.end(), layer) - layers.begin());
                     for (const auto &candidate : layer->purge_inner_walls()) {
                         const LayerRegion *region = candidate.region;
                         const auto *walls = candidate.wall.collection;
+                        const PrintRegionConfig &rcfg = region->region().config();
+                        if (PurgeIntoInnerWalls::in_top_or_bottom_shell(layer_idx, layers.size(),
+                                                                        rcfg.top_shell_layers.value,
+                                                                        rcfg.bottom_shell_layers.value))
+                            continue;
                         if (!tools.wiping_extrusions().is_overriddable(*walls, print.config(), *object, region->region()))
                             continue;
                         for (size_t copy = 0; copy < object->instances().size(); ++copy)
                             CHECK(tools.wiping_extrusions().is_entity_overridden(walls, object, copy));
                     }
+                }
     }
     CHECK(purged_support_loops > 0);
     CHECK(copies_differ);

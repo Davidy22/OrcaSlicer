@@ -656,7 +656,8 @@ void PrintObject::make_perimeters()
     // layers that need more loops are regenerated with bumped
     // Surface::extra_perimeters (infill has not run yet, so regeneration is
     // safe). The purge allocation itself happens later, in
-    // Print::_plan_purge_into_inner_walls().
+    // Print::_plan_purge_into_inner_walls(). Top/bottom shell layers are
+    // excluded from growth and allocation alike.
     const PrintConfig &purge_cfg = m_print->config();
     if (purge_cfg.purge_into_inner_walls.getBool() && !purge_cfg.spiral_mode.getBool()
         && purge_cfg.print_sequence != PrintSequence::ByObject && !m_layers.empty()) {
@@ -715,6 +716,20 @@ void PrintObject::make_perimeters()
                     add_filament(rcfg.bottom_surface_filament_id.value);
                 }
                 return filaments;
+            };
+
+            // Shell regions never contain purge (see
+            // PurgeIntoInnerWalls::in_top_or_bottom_shell).
+            auto is_shell_region = [this](size_t layer_idx, const LayerRegion *layerm) {
+                const PrintRegionConfig &config = layerm->region().config();
+                return PurgeIntoInnerWalls::in_top_or_bottom_shell(layer_idx, m_layers.size(),
+                                                                    config.top_shell_layers.value,
+                                                                    config.bottom_shell_layers.value);
+            };
+            auto layer_is_shell = [this, &is_shell_region](size_t layer_idx) {
+                const auto &regions = m_layers[layer_idx]->regions();
+                return std::all_of(regions.begin(), regions.end(),
+                                   [&](const LayerRegion *layerm) { return is_shell_region(layer_idx, layerm); });
             };
 
             // This object's share of each layer's purge demand: the total
@@ -790,15 +805,22 @@ void PrintObject::make_perimeters()
                         demand[layer_idx] = layer_demand / float(target_count);
                 }
             }
+            // No growth demand on shell layers; the taper below skips them too.
+            for (size_t layer_idx = 0; layer_idx < m_layers.size(); ++layer_idx)
+                if (layer_is_shell(layer_idx))
+                    demand[layer_idx] = 0.f;
 
             std::vector<int>   extra_loops(m_layers.size(), 0), applied_loops(m_layers.size(), 0);
             std::vector<float> measured(m_layers.size(), 0.f);
             // Candidate purge volume of the layer, counting every copy: a shared
             // layer is generated once but printed by each recipient.
-            auto measure_layer = [this, num_copies](size_t layer_idx) {
+            auto measure_layer = [this, num_copies, &is_shell_region](size_t layer_idx) {
                 float volume = 0.f;
-                for (const auto &candidate : m_layers[layer_idx]->purge_inner_walls())
+                for (const auto &candidate : m_layers[layer_idx]->purge_inner_walls()) {
+                    if (is_shell_region(layer_idx, candidate.region))
+                        continue;
                     volume += float(candidate.wall.collection->total_volume()) * num_copies;
+                }
                 return volume;
             };
             for (size_t layer_idx = 0; layer_idx < m_layers.size(); ++layer_idx)
@@ -822,6 +844,8 @@ void PrintObject::make_perimeters()
                     const float      cap = (demand[layer_idx] - measured[layer_idx]) / num_copies;
                     std::vector<float> cumulative;
                     for (const LayerRegion *layerm : m_layers[layer_idx]->regions()) {
+                        if (is_shell_region(layer_idx, layerm))
+                            continue;
                         std::vector<float> region_cumulative = layerm->purge_extra_loop_cumulative_volumes(applied_loops[layer_idx], cap);
                         if (cumulative.size() < region_cumulative.size())
                             cumulative.resize(region_cumulative.size(), cumulative.empty() ? 0.f : cumulative.back());
@@ -848,6 +872,8 @@ void PrintObject::make_perimeters()
                 // shared with the support wall growth, see
                 // PurgeIntoInnerWalls::tapered_rings().
                 for (size_t layer_idx = m_layers.size() - 1; layer_idx-- > 0;) {
+                    if (layer_is_shell(layer_idx))
+                        continue; // the taper never spills grown loops into shell layers
                     const int needed = PurgeIntoInnerWalls::tapered_rings(extra_loops[layer_idx + 1], 1);
                     if (extra_loops[layer_idx] < needed) {
                         extra_loops[layer_idx] = needed;
@@ -860,14 +886,15 @@ void PrintObject::make_perimeters()
                 m_purge_extra_perimeters = true;
                 tbb::parallel_for(
                     tbb::blocked_range<size_t>(0, m_layers.size()),
-                    [this, &extra_loops, &applied_loops](const tbb::blocked_range<size_t> &range) {
+                    [this, &extra_loops, &applied_loops, &is_shell_region](const tbb::blocked_range<size_t> &range) {
                         for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++layer_idx) {
                             const int delta = extra_loops[layer_idx] - applied_loops[layer_idx];
                             if (delta <= 0)
                                 continue;
                             m_print->throw_if_canceled();
                             for (LayerRegion *layerm : m_layers[layer_idx]->regions())
-                                layerm->apply_purge_extra_perimeters(delta);
+                                if (!is_shell_region(layer_idx, layerm))
+                                    layerm->apply_purge_extra_perimeters(delta);
                             m_layers[layer_idx]->make_perimeters();
                             applied_loops[layer_idx] = extra_loops[layer_idx];
                         }

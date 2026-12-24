@@ -6025,7 +6025,9 @@ void Print::_plan_purge_into_inner_walls()
                 return WipingExtrusions::can_purge(m_config, from, to) ? estimate_flush_volume(m_config, from, to) : 0.f;
             });
         double deficit = demand - tools.wiping_extrusions().purge_capacity(*this);
-        if (deficit <= EPSILON)
+        // All-shell heights are excluded by design; don't chase their
+        // deficit with support growth.
+        if (deficit <= EPSILON || tools.wiping_extrusions().all_objects_in_top_or_bottom_shell(*this))
             continue;
 
         // Any object's support may grow extra walls and receive purge,
@@ -6115,7 +6117,9 @@ void Print::_plan_purge_into_inner_walls()
         ++ layer_idx;
 
         layer_tools.wiping_extrusions().ensure_perimeters_infills_order(*this);
-        if (layer_leftover > 0.f) {
+        // All-shell heights are excluded by design, so their leftover is
+        // not a shortfall (counting it would warn on most prints).
+        if (layer_leftover > 0.f && !layer_tools.wiping_extrusions().all_objects_in_top_or_bottom_shell(*this)) {
             total_leftover += layer_leftover;
             if (layer_leftover > worst_layer_leftover) {
                 worst_layer_leftover = layer_leftover;

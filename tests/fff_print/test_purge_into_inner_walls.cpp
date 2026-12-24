@@ -1173,6 +1173,59 @@ TEST_CASE("Purge fills a foreign wall stack from the inside out", "[PurgeIntoInn
     CHECK(claimed.size() < available.size());
 }
 
+TEST_CASE("Top and bottom shell layers are excluded from purge into inner walls", "[PurgeIntoInnerWalls][Regression]")
+{
+    const char *generator = GENERATE("classic", "arachne");
+    CAPTURE(generator);
+
+    // Shell layers must neither grow nor claim purge loops; the mid-height
+    // control below pins that non-shell layers still claim native loops.
+    Model model;
+    Print print;
+    DynamicPrintConfig config = purge_config(generator, 3, false, 3);
+    // Grow loops on non-shell layers so the shell layers have something to refuse.
+    config.set_deserialize_strict({{"prime_volume", 25.}, {"enable_support", false}});
+    init_purge_print(print, model, config, true, 1);
+    print.process();
+    REQUIRE(print.objects().size() == 2);
+    const PrintObject *preferred = print.objects().front();
+    REQUIRE(preferred->layers().size() > 2);
+
+    // First/last (shell) layers, supports off: a foreign change must come
+    // back unabsorbed, with no loops grown or claimed there.
+    for (const Layer *layer : {preferred->layers().front(), preferred->layers().back()}) {
+        CAPTURE(layer->print_z);
+        for_each_extrusion_leaf(layer->regions().front()->perimeters, [&](const ExtrusionEntity &entity) {
+            if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(&entity))
+                CHECK_FALSE(loop->generated_for_purge);
+        });
+
+        LayerTools tools(layer->print_z);
+        tools.extruders = {2}; // foreign to the preferred object's walls (filament 1)
+        WipingExtrusions &wiping = tools.wiping_extrusions();
+        FilamentChangeStats stats;
+        CHECK_THAT(wiping.mark_wiping_extrusions(print, 0, 2, 5.f, stats),
+                   Catch::Matchers::WithinAbs(5., 1e-5));
+        for (const auto &candidate : layer->purge_inner_walls())
+            CHECK(wiping.get_extruder_override(candidate.wall.collection, preferred, 0) < 0);
+    }
+
+    // Control: a mid-height layer still claims loops as before.
+    const Layer *middle = preferred->layers()[1];
+    REQUIRE(!PurgeIntoInnerWalls::in_top_or_bottom_shell(1, preferred->layers().size(), 1, 1));
+    LayerTools tools(middle->print_z);
+    tools.extruders = {2};
+    WipingExtrusions &wiping = tools.wiping_extrusions();
+    FilamentChangeStats stats;
+    CHECK_THAT(wiping.mark_wiping_extrusions(print, 0, 2, 5.f, stats),
+               Catch::Matchers::WithinAbs(0., 1e-5));
+    size_t claims = 0;
+    for (const auto &candidate : middle->purge_inner_walls())
+        if (wiping.get_extruder_override(candidate.wall.collection, preferred, 0) >= 0)
+            ++claims;
+    CHECK(claims > 0);
+}
+
 TEST_CASE("Purge spots a transition its walls already print the color for", "[PurgeIntoInnerWalls][Regression]")
 {
     const char *generator = GENERATE("classic", "arachne");
@@ -1426,7 +1479,8 @@ TEST_CASE("Only purge-designated inner walls use purge speeds in exported G-code
     REQUIRE(fast_outer_moves > 0);
     if (enabled) {
         REQUIRE(purge_moves > 0);
-        REQUIRE(first_layer_purge_starts > 0);
+        // The first layer is a bottom shell layer: no purge starts there.
+        REQUIRE(first_layer_purge_starts == 0);
         REQUIRE(purge_starts > first_layer_purge_starts);
         REQUIRE(matching_purge_moves > 0);
         if (flush_flow > 0.)

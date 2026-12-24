@@ -3521,18 +3521,40 @@ int WipingExtrusions::get_extruder_override(const ExtrusionEntity* entity, const
     return it != entity_map.end() && copy_id < it->second.size() ? std::max(-1, int(it->second[copy_id])) : -1;
 }
 
+// Model-layer index of `layer` (layers().size() if absent, which the shell
+// test treats as past the top shell layer; defensive only, since callers
+// pass layers found via get_layer_at_printz()).
+static size_t purge_model_layer_index(const PrintObject &object, const Layer *layer)
+{
+    const LayerPtrs &layers = object.layers();
+    const auto it = std::find(layers.begin(), layers.end(), layer);
+    return it == layers.end() ? layers.size() : size_t(it - layers.begin());
+}
+
+static bool purge_in_top_or_bottom_shell(size_t layer_idx, size_t layer_count, const PrintRegion &region)
+{
+    const PrintRegionConfig &config = region.config();
+    return PurgeIntoInnerWalls::in_top_or_bottom_shell(layer_idx, layer_count,
+                                                        config.top_shell_layers.value,
+                                                        config.bottom_shell_layers.value);
+}
+
 float WipingExtrusions::purge_capacity(const Print& print) const
 {
     float capacity = 0.f;
     for (const PrintObject *object : print.objects()) {
         const float copies = float(object->instances().size());
-        if (const Layer *layer = object->get_layer_at_printz(m_layer_tools->print_z, EPSILON))
+        if (const Layer *layer = object->get_layer_at_printz(m_layer_tools->print_z, EPSILON)) {
+            const size_t layer_idx = purge_model_layer_index(*object, layer);
             for (const auto &candidate : layer->purge_inner_walls()) {
                 const auto &wall = candidate.wall;
                 if (!is_overriddable(*wall.collection, print.config(), *object, candidate.region->region()))
                     continue;
+                if (purge_in_top_or_bottom_shell(layer_idx, object->layers().size(), candidate.region->region()))
+                    continue;
                 capacity += float(wall.collection->total_volume()) * copies;
             }
+        }
         if (const SupportLayer *support = object->get_support_layer_at_printz(m_layer_tools->print_z, EPSILON))
             for_each_extrusion_leaf(support->support_fills, [&](const ExtrusionEntity &entity) {
                 if (is_support_overriddable(entity.role(), *object))
@@ -3540,6 +3562,23 @@ float WipingExtrusions::purge_capacity(const Print& print) const
             });
     }
     return capacity;
+}
+
+bool WipingExtrusions::all_objects_in_top_or_bottom_shell(const Print &print) const
+{
+    bool any_object = false;
+    for (const PrintObject *object : print.objects()) {
+        const Layer *layer = object->get_layer_at_printz(m_layer_tools->print_z, EPSILON);
+        if (layer == nullptr)
+            continue;
+        any_object = true;
+        const size_t layer_idx   = purge_model_layer_index(*object, layer);
+        const size_t layer_count = object->layers().size();
+        for (const LayerRegion *layerm : layer->regions())
+            if (!purge_in_top_or_bottom_shell(layer_idx, layer_count, layerm->region()))
+                return false; // a non-shell region at this height can absorb purge
+    }
+    return any_object;
 }
 
 // A wall carries the purge color without repainting anything when the loop
@@ -3622,11 +3661,15 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
 
             size_t num_of_copies = object->instances().size();
             const bool preferred = object->config().purge_into_inner_walls_preferred.getBool();
+            const size_t layer_idx = purge_model_layer_index(*object, this_layer);
 
             for (const auto &candidate : this_layer->purge_inner_walls()) {
                 const LayerRegion *layerm = candidate.region;
                 const auto *coll = candidate.wall.collection;
                 if (!is_overriddable(*coll, print.config(), *object, layerm->region()))
+                    continue;
+                // Shell layers never absorb purge; their loops stay native.
+                if (purge_in_top_or_bottom_shell(layer_idx, object->layers().size(), layerm->region()))
                     continue;
 
                 const bool matches_purge_color = wall_matches_purge_color(lt, *coll, layerm->region(), new_extruder);
@@ -3888,11 +3931,16 @@ bool WipingExtrusions::has_matching_target(const Print &print, unsigned int new_
         return false;
     const LayerTools &lt = *m_layer_tools;
     for (const PrintObject *object : print.objects())
-        if (const Layer *layer = object->get_layer_at_printz(lt.print_z, EPSILON))
-            for (const auto &candidate : layer->purge_inner_walls())
+        if (const Layer *layer = object->get_layer_at_printz(lt.print_z, EPSILON)) {
+            const size_t layer_idx = purge_model_layer_index(*object, layer);
+            for (const auto &candidate : layer->purge_inner_walls()) {
+                if (purge_in_top_or_bottom_shell(layer_idx, object->layers().size(), candidate.region->region()))
+                    continue;
                 if (this->is_overriddable(*candidate.wall.collection, print.config(), *object, candidate.region->region()) &&
                     wall_matches_purge_color(lt, *candidate.wall.collection, candidate.region->region(), new_extruder))
                     return true;
+            }
+        }
     return false;
 }
 
