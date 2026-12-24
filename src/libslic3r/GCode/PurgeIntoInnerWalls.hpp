@@ -96,6 +96,23 @@ inline std::optional<Point> seam_point(const Points &polygon, double fraction,
     return last_point; // accumulated rounding at fraction 1
 }
 
+// Top/bottom shell layers are excluded from purge into inner walls: there
+// the wall stack acts like a single outer wall, so purge reaching the first
+// inner loop bleeds through the visible face. Elsewhere the wall count
+// stays a claim-order preference. Indices are model-layer based; the shell
+// counts come from the region config.
+inline bool in_top_or_bottom_shell(size_t layer_idx, size_t layer_count,
+                                   int top_shell_layers, int bottom_shell_layers)
+{
+    if (layer_count == 0)
+        return false;
+    const size_t bottom = bottom_shell_layers > 0
+        ? std::min<size_t>(size_t(bottom_shell_layers), layer_count) : size_t(0);
+    const size_t top = top_shell_layers > 0
+        ? std::min<size_t>(size_t(top_shell_layers), layer_count) : size_t(0);
+    return layer_idx < bottom || layer_idx >= layer_count - top;
+}
+
 // Tiers are consumed in this order: preferred objects first, then walls that
 // can carry the purge color without repainting anything. A color match is not
 // merely a tie-breaker: purge placed in a wall (or a region) that already
