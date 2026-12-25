@@ -6109,7 +6109,7 @@ void Print::_plan_purge_into_inner_walls()
     float  worst_layer_leftover = 0.f;
     double worst_layer_z        = 0.;
 
-    // Same demand derivation (and the same marking) the belt purge prism uses.
+    // Mark every toolchange of every layer; leftovers drive the warning below.
     const std::vector<float> layer_leftovers = this->_wipe_purge_at_toolchanges();
     size_t layer_idx = 0;
     for (auto &layer_tools : m_wipe_tower_data.tool_ordering.layer_tools()) {
@@ -6132,7 +6132,7 @@ void Print::_plan_purge_into_inner_walls()
     if (total_leftover > 1.f) {
         const auto &stats = m_tool_ordering.m_stats_by_single_extruder;
         this->active_step_add_warning(
-            PrintStateBase::WarningLevel::NOTIFICATION_ONLY,
+            PrintStateBase::WarningLevel::NON_CRITICAL,
             Slic3r::format(_u8L("Purge into inner walls could not absorb the full purge volume: %1% mm³ in total could not "
                                 "be purged into model inner walls or supports even after growing extra wall loops (worst layer: %2% mm³ at height %3%; "
                                 "affected toolchanges: %4%; affected layers: %5%). The purge volume was reduced proportionally on those "

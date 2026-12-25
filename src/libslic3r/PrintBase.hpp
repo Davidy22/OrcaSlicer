@@ -60,9 +60,7 @@ public:
 
     enum class WarningLevel {
         NON_CRITICAL,
-        CRITICAL,
-        // Keep the slicing notification, but do not repeat it in the print/export dialog.
-        NOTIFICATION_ONLY
+        CRITICAL
     };
 
     enum SlicingNotificationType

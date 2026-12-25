@@ -716,7 +716,7 @@ TEST_CASE("Inner-wall purge warns only for a measured shortfall without a print-
     const PrintStateBase::Warning &warning = state.warnings.front();
     CHECK(warning.current);
     CHECK_FALSE(warning.message.empty());
-    CHECK(warning.level == PrintStateBase::WarningLevel::NOTIFICATION_ONLY);
+    CHECK(warning.level == PrintStateBase::WarningLevel::NON_CRITICAL);
 }
 
 TEST_CASE("Inner-wall purge warns when the print mode cannot purge at all", "[PurgeIntoInnerWalls][Regression]")
