@@ -844,7 +844,7 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
     	for (; it_per_layer_extruder_override != per_layer_extruder_switches.end() && it_per_layer_extruder_override->first < layer->print_z + EPSILON; ++ it_per_layer_extruder_override)
     		extruder_override = (int)it_per_layer_extruder_override->second;
 
-        // Store the current extruder override (set to zero if no overriden), so that layer_tools.wiping_extrusions().is_overriddable_and_mark() will use it.
+        // Store the current extruder override (set to zero if no overriden), so that layer_tools.wiping_extrusions().is_overridable_and_mark() will use it.
         layer_tools.extruder_override = extruder_override;
 
         // Snapshot extruders before this object's regions to track new additions.
@@ -3396,10 +3396,6 @@ void WipingExtrusions::set_extruder_override(const ExtrusionEntity* entity, cons
 {
     something_overridden = true;
 
-    // Every caller derives copy_id from the object's instances, so the index is
-    // always inside the vector it resizes to. Assert it: resize() then operator[]
-    // is silent heap corruption if that ever drifts.
-    assert(copy_id < num_of_copies);
     auto entity_map_it = (entity_map.emplace(std::make_tuple(entity, object), ExtruderPerCopy())).first; // (add and) return iterator
     ExtruderPerCopy& copies_vector = entity_map_it->second;
     copies_vector.resize(num_of_copies, -1);

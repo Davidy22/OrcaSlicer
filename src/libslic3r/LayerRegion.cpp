@@ -178,10 +178,6 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
     if (print_config.purge_into_inner_walls && !print_config.spiral_mode && print_config.print_sequence != PrintSequence::ByObject)
         this->perimeters.split_purge_inner_walls();
 
-    // ORCA: Purge into inner walls capacity planning is driven by
-    // PrintObject::make_perimeters(): it measures the purge candidate volume
-    // of the perimeters generated here and regenerates layers that need
-    // extra inner wall loops.
 }
 
 // ORCA: Purge into inner walls - take extra_loops more inner wall loops into
