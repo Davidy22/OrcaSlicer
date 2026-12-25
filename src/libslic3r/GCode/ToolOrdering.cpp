@@ -4021,15 +4021,13 @@ void WipingExtrusions::ensure_perimeters_infills_order(const Print& print)
 const WipingExtrusions::ExtruderPerCopy* WipingExtrusions::get_extruder_overrides(const ExtrusionEntity* entity, const PrintObject* object, int correct_extruder_id, size_t num_of_copies)
 {
 	ExtruderPerCopy *overrides = nullptr;
-    const auto key = std::make_tuple(entity, object);
-    auto entity_map_it = entity_map.find(key);
+    auto entity_map_it = entity_map.find(std::make_tuple(entity, object));
     if (entity_map_it != entity_map.end()) {
         overrides = &entity_map_it->second;
-        overrides->resize(num_of_copies, -1);
-        for (size_t copy = 0; copy < num_of_copies; ++copy)
-            if ((*overrides)[copy] == -1)
-                (*overrides)[copy] = -correct_extruder_id - 1;
-    }
+    	overrides->resize(num_of_copies, -1);
+	    // Each -1 now means "print as usual" - we will replace it with actual extruder id (shifted it so we don't lose that information):
+	    std::replace(overrides->begin(), overrides->end(), -1, -correct_extruder_id-1);
+	}
     return overrides;
 }
 
