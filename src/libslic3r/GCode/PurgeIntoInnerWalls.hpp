@@ -4,7 +4,6 @@
 #include <array>
 #include <cstddef>
 #include <cmath>
-#include <map>
 #include <optional>
 #include <tuple>
 #include <vector>
@@ -22,6 +21,7 @@ inline T tapered_rings(T rings, T layers_between)
     return rings > layers_between ? rings - layers_between : T(0);
 }
 
+template<typename Extruders, typename F>
 inline void for_each_toolchange(const Extruders &extruders, int &previous, F &&fn)
 {
     for (const unsigned int filament : extruders) {
@@ -93,9 +93,9 @@ inline auto wall_tier(bool preferred, bool matches_purge_color)
     return std::make_tuple(preferred, matches_purge_color);
 }
 
-inline auto wall_depth_priority(bool matches_purge_color, int inset_idx, bool existing)
+inline auto wall_depth_priority(int inset_idx, bool existing)
 {
-    return std::make_tuple(matches_purge_color ? -inset_idx : inset_idx, existing);
+    return std::make_tuple(inset_idx, existing);
 }
 
 inline bool wall_before(bool a_matches_purge_color, int a_inset, bool a_existing, float a_volume,
@@ -103,8 +103,8 @@ inline bool wall_before(bool a_matches_purge_color, int a_inset, bool a_existing
 {
     if (a_matches_purge_color != b_matches_purge_color)
         return a_matches_purge_color;
-    const auto a_depth = wall_depth_priority(a_matches_purge_color, a_inset, a_existing);
-    const auto b_depth = wall_depth_priority(a_matches_purge_color, b_inset, b_existing);
+    const auto a_depth = wall_depth_priority(a_inset, a_existing);
+    const auto b_depth = wall_depth_priority(b_inset, b_existing);
     return a_depth != b_depth ? a_depth > b_depth : a_volume < b_volume;
 }
 

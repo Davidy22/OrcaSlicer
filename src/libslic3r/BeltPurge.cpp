@@ -260,7 +260,6 @@ void Print::_plan_belt_purge()
     double worst_layer_z       = 0.;
 
     unsigned int current_extruder_id = m_wipe_tower_data.tool_ordering.first_extruder();
-    FilamentChangeStats stats;
     for (auto &layer_tools : m_wipe_tower_data.tool_ordering.layer_tools()) {
         float layer_leftover = 0.f;
         for (const unsigned int extruder_id : layer_tools.extruders) {
@@ -270,7 +269,7 @@ void Print::_plan_belt_purge()
                 wipe_volumes[current_extruder_id][extruder_id] * flush_multiplier :
                 (float) m_config.prime_volume;
             float leftover = layer_tools.wiping_extrusions().mark_wiping_extrusions(*this, current_extruder_id, extruder_id,
-                                                                                    volume_to_wipe, stats);
+                                                                                    volume_to_wipe);
             layer_leftover += leftover;
             current_extruder_id = extruder_id;
         }

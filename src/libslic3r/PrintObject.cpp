@@ -555,7 +555,6 @@ void PrintObject::make_perimeters()
         m_print->throw_if_canceled();
     }
     m_typed_slices = false;
-    m_purge_extra_perimeters = false;
     anchor_bridges_in_neighbours(m_layers, [this]() { m_print->throw_if_canceled(); });
 
     // compare each layer to the one below, and mark those slices needing
@@ -791,7 +790,6 @@ void PrintObject::make_perimeters()
                 }
                 if (!changed)
                     break;
-                m_purge_extra_perimeters = true;
                 tbb::parallel_for(
                     tbb::blocked_range<size_t>(0, m_layers.size()),
                     [this, &extra_loops, &applied_loops, &is_shell_region](const tbb::blocked_range<size_t> &range) {

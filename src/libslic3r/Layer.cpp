@@ -30,7 +30,6 @@
 #include <memory>
 #include <optional>
 #include <limits>
-#include <cmath>
 #include "Config.hpp"
 #include "GCode/PurgeIntoInnerWalls.hpp"
 #include "MultiMaterialSegmentation.hpp"

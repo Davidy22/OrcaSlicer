@@ -3531,8 +3531,14 @@ static bool purge_in_top_or_bottom_shell(size_t layer_idx, size_t layer_count, c
 float WipingExtrusions::purge_capacity(const Print& print) const
 {
     float capacity = 0.f;
+    // A support layer is claimed at most once, so count it once even if several
+    // objects report it at this print_z; its volume then serves the copies of
+    // every object that prints it.
+    std::map<const SupportLayer *, size_t> support_copies;
     for (const PrintObject *object : print.objects()) {
-        const float copies = float(object->instances().size());
+        const size_t instances = object->instances().size();
+        if (instances == 0)
+            continue;
         if (const Layer *layer = object->get_layer_at_printz(m_layer_tools->print_z, EPSILON)) {
             const size_t layer_idx = purge_model_layer_index(*object, layer);
             for (const auto &candidate : layer->purge_inner_walls()) {
@@ -3541,14 +3547,27 @@ float WipingExtrusions::purge_capacity(const Print& print) const
                     continue;
                 if (purge_in_top_or_bottom_shell(layer_idx, object->layers().size(), candidate.region->region()))
                     continue;
-                capacity += float(wall.collection->total_volume()) * copies;
+                // Per copy: an entity that an earlier toolchange already claimed
+                // on this layer is no longer capacity for the next one.
+                const float volume = float(wall.collection->total_volume());
+                for (size_t copy = 0; copy < instances; ++copy)
+                    if (!is_entity_overridden(wall.collection, object, copy))
+                        capacity += volume;
             }
         }
         if (const SupportLayer *support = object->get_support_layer_at_printz(m_layer_tools->print_z, EPSILON))
-            for_each_extrusion_leaf(support->support_fills, [&](const ExtrusionEntity &entity) {
-                if (is_support_overriddable(entity.role(), *object))
-                    capacity += float(entity.total_volume()) * copies;
-            });
+            support_copies[support] += instances;
+    }
+    for (const auto &[support, copies] : support_copies) {
+        const PrintObject *object = support->object();
+        for_each_extrusion_leaf(support->support_fills, [&](const ExtrusionEntity &entity) {
+            if (!is_support_overriddable(entity.role(), *object))
+                return;
+            const float volume = float(entity.total_volume());
+            for (size_t copy = 0; copy < copies; ++copy)
+                if (!is_entity_overridden(&entity, object, copy))
+                    capacity += volume;
+        });
     }
     return capacity;
 }
@@ -3578,8 +3597,8 @@ static bool wall_matches_purge_color(const LayerTools &lt, const ExtrusionEntity
 
 // Following function iterates through all extrusions on the layer, remembers those that could be used for wiping after toolchange
 // and returns volume that is left to be wiped on the wipe tower.
-// stats: reference to FilamentChangeStats to update purge-into-inner-walls statistics
-float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int old_extruder, unsigned int new_extruder, float volume_to_wipe, FilamentChangeStats& stats)
+// stats: optional; collects the purge-into-inner-walls shortfall statistics.
+float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int old_extruder, unsigned int new_extruder, float volume_to_wipe, FilamentChangeStats *stats)
 {
     const LayerTools& lt = *m_layer_tools;
     const float min_infill_volume = 0.f; // ignore infill with smaller volume than this
@@ -3671,8 +3690,7 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
 
         // Group loops into (object priority, exterior color) tiers across all
         // objects, not one whole object at a time, then order each tier with
-        // wall_before(): matching walls by distance to their exterior, foreign
-        // walls deepest loop first, i.e. innermost. Equal keys keep
+        // wall_before(): deepest loop first, i.e. innermost. Equal keys keep
         // deterministic object/copy order and shell reuse.
         std::stable_sort(candidates.begin(), candidates.end(), [](const PurgeCandidate& a, const PurgeCandidate& b) {
             const auto a_tier = PurgeIntoInnerWalls::wall_tier(a.preferred, a.matches_purge_color);
@@ -3687,15 +3705,11 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
         // asking for the color a region already prints on its exterior is
         // served before a foreign region loses a wall, and only then does the
         // next tier get a turn. Inside a tier the walls are claimed in
-        // wall_before() order, front to back, never re-picked: a matching tier
-        // works inwards from its own exterior, and a foreign tier works
-        // outwards from the deepest loop of every object. The two tiers
-        // therefore consume the stack from opposite ends, so a transition that
-        // runs early cannot take the shell another transition would have
-        // printed in its own exterior color - it can only take the inner loops.
-        // Both keep the purge color one contiguous run and the loops nearest a
-        // visible boundary out of it. Visible boundaries stay native because
-        // only inset_idx > 0 loops are ever tagged as candidates (see
+        // wall_before() order, front to back, never re-picked: every tier works
+        // outwards from the deepest loop of every object, so the purge color
+        // stays one contiguous run and the loops nearest a visible boundary
+        // keep their color. Visible boundaries stay native because only
+        // inset_idx > 0 loops are ever tagged as candidates (see
         // ExtrusionEntityCollection::is_purge_inner_wall_candidate()).
         const auto claim = [&](const PurgeCandidate& cand) {
             const size_t num_of_copies = cand.object->instances().size();
@@ -3714,11 +3728,11 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
                 ++tier_end;
 
             // Claimed loops are dropped from this list, which stays in
-            // wall_before() order because the tier is sorted that way: ascending
-            // volume for a foreign tier, nearest-exterior first for a matching
-            // one. Always taking the front keeps the claim run contiguous in
-            // that order; jumping to whichever loop fits the remainder best
-            // would interleave purge and native loops and band the walls.
+            // wall_before() order because the tier is sorted that way: deepest
+            // loop first. Always taking the front keeps the claim run
+            // contiguous in that order; jumping to whichever loop fits the
+            // remainder best would interleave purge and native loops and band
+            // the walls.
             std::vector<size_t> unclaimed;
             unclaimed.reserve(tier_end - tier_begin);
             for (size_t i = tier_begin; i < tier_end; ++i)
@@ -3767,11 +3781,11 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
         const float shortfall = std::max(0.f, requested_volume - purge_consumed);
 
         // Update statistics
-        if (shortfall > 0.f) {
-            ++stats.purge_inner_walls_affected_transition_count;
+        if (shortfall > 0.f && stats != nullptr) {
+            ++stats->purge_inner_walls_affected_transition_count;
             if (!m_purge_shortfall_counted) {
                 m_purge_shortfall_counted = true;
-                ++stats.purge_inner_walls_affected_layer_count;
+                ++stats->purge_inner_walls_affected_layer_count;
             }
         }
 

@@ -2351,10 +2351,6 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
 
     // Belt printer validation: incompatible features.
     if (m_config.belt_printer.value) {
-        if (m_config.purge_into_inner_walls && this->has_belt_purge_tower()) {
-            return { L("Purge into inner walls and the belt purge tower cannot be enabled together. Disable one of them."),
-                     nullptr, "purge_into_inner_walls" };
-        }
         for (const PrintObject *object : m_objects) {
             if (object->config().raft_layers > 0)
                 return { L("Raft is not compatible with belt printer mode.") };
@@ -5652,7 +5648,7 @@ void Print::_make_wipe_tower()
                                 : m_config.flush_multiplier.get_at(extruder_id);
                             volume_to_purge *= flush_multiplier;
                             volume_to_purge = layer_tools.wiping_extrusions().mark_wiping_extrusions(
-                                *this, current_filament_id, filament_id, volume_to_purge, m_tool_ordering.m_stats_by_single_extruder);
+                                *this, current_filament_id, filament_id, volume_to_purge);
                         }
                         nozzle_recorder.set_nozzle_status(nozzle_id, filament_id, extruder_id);
                     }
@@ -5797,7 +5793,7 @@ void Print::_make_wipe_tower()
 
                             // try to assign some infills/objects for the wiping:
                             volume_to_wipe = layer_tools.wiping_extrusions().mark_wiping_extrusions(*this, current_extruder_id, extruder_id,
-                                                                                                    volume_to_wipe, m_tool_ordering.m_stats_by_single_extruder);
+                                                                                                    volume_to_wipe);
 
                             // add back the minimal amount toforce on the wipe tower:
                             volume_to_wipe += (float) m_config.filament_minimal_purge_on_wipe_tower.get_at(extruder_id);
@@ -5920,7 +5916,7 @@ std::vector<float> Print::_wipe_purge_at_toolchanges()
         float layer_leftover = 0.f;
         for (const auto &[from, to] : transitions)
             layer_leftover += layer_tools.wiping_extrusions().mark_wiping_extrusions(
-                *this, from, to, estimate_flush_volume(m_config, from, to), m_tool_ordering.m_stats_by_single_extruder);
+                *this, from, to, estimate_flush_volume(m_config, from, to), &m_tool_ordering.m_stats_by_single_extruder);
         layer_leftovers.emplace_back(layer_leftover);
     }
     return layer_leftovers;
